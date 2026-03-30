@@ -1,6 +1,9 @@
 import xml.etree.ElementTree as ET
 import sys
 import os
+import zipfile
+import io
+import json
 from datetime import datetime
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -13,11 +16,14 @@ NS = {
     'cbc': 'urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2',
 }
 
-def parse_ubl_xml(file_path):
-    """Parses e-Factura UBL XML document."""
+def parse_ubl_xml(xml_source):
+    """Parses e-Factura UBL XML document from path, file-like object, or bytes."""
     try:
-        tree = ET.parse(file_path)
-        root = tree.getroot()
+        if isinstance(xml_source, (bytes, str)) and (not isinstance(xml_source, str) or not os.path.exists(xml_source)):
+            root = ET.fromstring(xml_source)
+        else:
+            tree = ET.parse(xml_source)
+            root = tree.getroot()
         
         # Extract Header Info
         invoice_id = root.find('cbc:ID', NS).text if root.find('cbc:ID', NS) is not None else "N/A"
@@ -63,26 +69,56 @@ def parse_ubl_xml(file_path):
             'items': items
         }
     except Exception as e:
-        print(f"Eroare la procesarea XML-ului {file_path}: {e}")
+        print(f"Eroare la procesarea XML-ului: {e}")
         return None
 
 def get_selling_prices(items):
-    """Cere interactiv preturile de vanzare pentru fiecare produs in fiecare fisier."""
+    """Obține prețurile din Preturi.json sau cere interactiv dacă lipsesc."""
+    prices = {}
+    updated = False
+    
+    if os.path.exists("Preturi.json"):
+        try:
+            with open("Preturi.json", "r", encoding="utf-8") as f:
+                content = f.read().strip()
+                if content:
+                    prices = json.loads(content)
+        except json.JSONDecodeError as e:
+            print(f">>> EROARE: Fisierul Preturi.json este invalid (eroare de format): {e}")
+            print(">>> Verificati daca ati uitat vreo virgula sau daca JSON-ul este corect.\n")
+        except Exception as e:
+            print(f"Eroare la citirea Preturi.json: {e}")
+    
     for item in items:
-        p_name = item['name']
-        print("\n" + "="*40)
-        print(f"INTRODUCERE PRET: {p_name}")
-        print("="*40)
-        while True:
-            try:
-                prompt = f"\nProdus: {p_name}\nPret Achizitie (Net): {item['net_unit_price']:.2f} RON\nTVA: {item['vat_percent']}%\n"
-                prompt += "Introduceti Pretul de Vanzare (CU TVA) pentru 1 unitate: "
-                price_str = input(prompt)
-                sell_price_with_vat = float(price_str)
-                item['sell_price_with_vat'] = sell_price_with_vat
-                break
-            except ValueError:
-                print("Intrare invalida. Va rugam sa introduceti o valoare numerica.")
+        # Folosim strip() pentru a ignora spatiile accidentale la inceput sau sfarsit
+        p_name = item['name'].strip()
+        
+        if p_name in prices:
+            item['sell_price_with_vat'] = float(prices[p_name])
+            print(f"PRET CUNOSCUT: {p_name} -> {item['sell_price_with_vat']:.2f} RON")
+        else:
+            print("\n" + "="*40)
+            print(f"PRODUS NOU: {p_name}")
+            print("="*40)
+            while True:
+                try:
+                    price_str = input(f"Introduceti Pretul de Vanzare (CU TVA) pentru {p_name}: ")
+                    sell_price = float(price_str)
+                    item['sell_price_with_vat'] = sell_price
+                    prices[p_name] = sell_price
+                    updated = True
+                    break
+                except ValueError:
+                    print("Intrare invalida. Va rugam sa introduceti doar cifre (ex: 7.50).")
+
+    if updated:
+        try:
+            with open("Preturi.json", "w", encoding="utf-8") as f:
+                json.dump(prices, f, indent=4)
+            print("\nSUCCES: Preturi.json a fost actualizat.")
+        except Exception as e:
+            print(f"Eroare la salvarea Preturi.json: {e}")
+            
     return items
 
 def calculate_nir_data(data):
@@ -226,22 +262,47 @@ def generate_pdf(data, table_rows, totals, output_path):
     doc.build(elements)
     print(f"SUCCES: Document NIR generat: {output_path}")
 
-def process_single_file(xml_path):
-    """Proceseaza un singur fisier XML si genereaza un PDF."""
-    print(f"\n--- Procesare: {os.path.basename(xml_path)} ---")
-    data = parse_ubl_xml(xml_path)
+def process_single_file(path):
+    """Proceseaza un fisier (XML sau ZIP) si genereaza un PDF."""
+    print(f"\n--- Procesare: {os.path.basename(path)} ---")
+    
+    data = None
+    if path.lower().endswith('.zip'):
+        try:
+            with zipfile.ZipFile(path, 'r') as z:
+                # Cauta fisiere XML care NU contin 'semnatura_' in nume
+                xml_files = [f for f in z.namelist() if f.lower().endswith('.xml') and 'semnatura_' not in f.lower()]
+                if not xml_files:
+                    print(f"AVERTISMENT: Nu am gasit niciun XML valid in arhiva {path}")
+                    return
+                
+                # Procesam primul XML gasit
+                target_xml = xml_files[0]
+                print(f"S-a extras: {target_xml}")
+                with z.open(target_xml) as f:
+                    xml_content = f.read()
+                    data = parse_ubl_xml(xml_content)
+        except Exception as e:
+            print(f"Eroare la deschiderea arhivei {path}: {e}")
+            return
+    else:
+        # Presupunem ca este un XML direct
+        data = parse_ubl_xml(path)
+        
     if not data:
+        print(f"Eroare: Nu s-au putut extrage datele din {path}")
         return
     
     data['items'] = get_selling_prices(data['items'])
     
-    output_pdf = os.path.splitext(xml_path)[0] + "_NIR.pdf"
+    # Salvare PDF in acelasi folder cu sursa
+    output_pdf = os.path.splitext(path)[0] + "_NIR.pdf"
     rows, totals = calculate_nir_data(data)
     generate_pdf(data, rows, totals, output_pdf)
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Utilizare: py xml_to_pdf.py <fisier_xml_sau_director>")
+        print("Utilizare: py xml_to_pdf.py <fisier_xml_sau_zip_sau_director>")
         sys.exit(1)
         
     path_input = sys.argv[1]
@@ -251,12 +312,14 @@ if __name__ == "__main__":
         sys.exit(1)
     
     if os.path.isdir(path_input):
-        xml_files = [os.path.join(path_input, f) for f in os.listdir(path_input) if f.lower().endswith('.xml')]
-        if not xml_files:
-            print("Nu s-au gasit fisiere XML in director.")
+        # Scanare fisiere XML si ZIP in director
+        files = [os.path.join(path_input, f) for f in os.listdir(path_input) 
+                 if f.lower().endswith('.xml') or f.lower().endswith('.zip')]
+        if not files:
+            print("Nu s-au gasit fisiere XML sau ZIP in director.")
         else:
-            print(f"Am gasit {len(xml_files)} fisiere XML. Incep procesarea bulk...")
-            for f in xml_files:
+            print(f"Am gasit {len(files)} fisiere. Incep procesarea...")
+            for f in files:
                 process_single_file(f)
     else:
         process_single_file(path_input)
