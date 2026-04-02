@@ -4,6 +4,7 @@ import os
 import zipfile
 import io
 import json
+import re
 from datetime import datetime
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -37,14 +38,26 @@ def parse_ubl_xml(xml_source):
         
         # Extract Items
         items = []
+        is_paypoint = "paypoint" in supplier_name.lower()
+        
         for line in root.findall('.//cac:InvoiceLine', NS):
             item_name = line.find('.//cac:Item/cbc:Name', NS).text
+            
+            # Quantity Logic: ONLY for PayPoint invoices, multiply by the LAST number found in the name
+            multiplier = 1.0
+            if is_paypoint:
+                numbers = re.findall(r'\d+', item_name)
+                if numbers:
+                    multiplier = float(numbers[-1]) # Use the LAST number found
+            
             qty_node = line.find('cbc:InvoicedQuantity', NS)
-            qty = float(qty_node.text)
+            original_qty = float(qty_node.text)
+            qty = original_qty * multiplier
             unit = qty_node.attrib.get('unitCode', 'BUC')
             
             price_node = line.find('.//cac:Price/cbc:PriceAmount', NS)
-            net_unit_price = float(price_node.text)
+            original_net_unit_price = float(price_node.text)
+            net_unit_price = original_net_unit_price / multiplier
             
             vat_percent = 0.0
             tax_category = line.find('.//cac:ClassifiedTaxCategory', NS)
@@ -148,7 +161,7 @@ def calculate_nir_data(data):
         adaos_unit = round(adaos_tot / qty, 2) if qty != 0 else 0.0
         adaos_percent = round((adaos_tot / val_net_in * 100.0), 2) if val_net_in != 0 else 0.0
         
-        um = "BUC" if item['unit'] == "XPP" else item['unit']
+        um = "BUC"
         
         table_rows.append([
             str(i + 1), item['name'], f"{int(item['vat_percent'])}%", um,
@@ -195,6 +208,7 @@ def generate_pdf(data, table_rows, totals, output_path):
     header_style = ParagraphStyle('Header', parent=styles['Normal'], fontSize=9, leading=11)
     
     elements.append(Paragraph(f"Unitatea: <b>{data['customer'].upper()}</b>", header_style))
+    elements.append(Paragraph(f"Furnizor: <b>{data['supplier'].upper()}</b>", header_style))
     elements.append(Paragraph(f"Localitatea: FILIPESTI", header_style))
     elements.append(Spacer(1, 15))
     elements.append(Paragraph("NOTA DE RECEPTIE SI CONSTATARE DIFERENTE", title_style))

@@ -1,0 +1,16 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Process FocusSat",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/xml_to_pdf.py",
+            "args": [
+                "C:\\Users\\murat_897e3kf\\Downloads\\Martie"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        }
+    ]
+}
